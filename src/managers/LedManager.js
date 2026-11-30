@@ -1,6 +1,14 @@
 // Vendor
 const { ipcMain } = require('electron');
 
+// Utils
+const { toLedLines } = require('../utils/ledColor');
+
+// Page colours are made LED-safe before they reach the board (full
+// brightness, saturation floor, gamma: see utils/ledColor.js). The wire
+// format is untouched. The startup breath is written as is.
+const LED_COLOR_CORRECTION = true;
+
 // Commands understood by the board (see arduino/scripts/V6-LED/SerialCommands.h).
 const COMMAND_CLEAR = 'type:led__cmd:clear\n';
 const fillCommand = (strip, r, g, b) => `type:led__cmd:fill__strip:${strip}__color:${r},${g},${b}\n`;
@@ -137,7 +145,7 @@ class LedManager {
 
     _setColorHandler(event, payload = {}) {
         this._stopBreath();
-        this._write(payload.data);
+        this._write(LED_COLOR_CORRECTION ? toLedLines(payload.data) : payload.data);
     }
 
     _clearHandler() {
