@@ -13,14 +13,18 @@ const COMMAND_CLEAR = 'type:led__cmd:clear\n';
  * coalesces the lines into frames.
  *
  * The launcher only adds hygiene: the strips are cleared whenever the window
- * navigates (a game can never leave its colours behind) and whenever the board
- * announces it has (re)booted.
+ * goes back to the menu (a game can never leave its colours behind) and
+ * whenever the board announces it has (re)booted. Starting a game does not
+ * clear them: the menu has just painted the selected game's colours, and most
+ * games never set LEDs (old axis-api builds have no LED API), so they keep
+ * those; a game that drives the LEDs paints over them.
  */
 class LedManager {
     constructor(options = {}) {
         // Props
         this._serialPort = options.serialPort;
         this._parser = options.parser;
+        this._windowManager = options.windowManager;
         this._window = options.windowManager.window;
 
         // Setup
@@ -76,7 +80,10 @@ class LedManager {
     }
 
     _navigationHandler() {
-        // Any page change: menu, game start, game exit, sleep.
+        // WindowManager sets its url before loading (openUrl, exit, sleep), so
+        // it is the page being loaded. Game start (or a game reloading):
+        // keep the menu's colours. Back to the menu: clear, it repaints.
+        if (this._windowManager.url !== this._windowManager.originalUrl) return;
         this.clear();
     }
 
