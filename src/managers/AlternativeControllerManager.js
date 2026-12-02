@@ -5,6 +5,7 @@ const { ReadlineParser } = require('@serialport/parser-readline');
 
 // Utils
 const parseMessage = require('../utils/parseMessage');
+const formatMessage = require('../utils/formatMessage');
 
 // Alternative boards talk at the de-facto default of Uno / Nano / ESP32
 // sketches. Teensy ignores the baud rate on USB serial.
@@ -42,8 +43,12 @@ const STATE_CLOSED = 'closed';
  *   alternative:disconnected  { slot, name, path }
  *   alternative:message       { slot, name, data }   data = fields minus `type`, plus `controller` (the name)
  *   alternative:raw           { path, line }         every line, for the debug page
+ *   alternative:sent          { path, line }         every line written by alternative:send, for the debug page
  * IPC (renderer -> main):
  *   alternative:list          invoke -> [{ path, state, slot, name, ...usb ids }]
+ *   alternative:send          { slot, name, data }   written to the board in `slot` (only if it is still
+ *                                                     called `name`) as `type:command__<data fields>`
+ *                                                     (see utils/formatMessage)
  */
 class AlternativeControllerManager {
     constructor(options = {}) {
@@ -74,12 +79,14 @@ class AlternativeControllerManager {
         this._addedHandler = this._addedHandler.bind(this);
         this._removedHandler = this._removedHandler.bind(this);
         this._listHandler = this._listHandler.bind(this);
+        this._sendHandler = this._sendHandler.bind(this);
     }
 
     _setupEventListeners() {
         this._watcher.on('added', this._addedHandler);
         this._watcher.on('removed', this._removedHandler);
         ipcMain.handle('alternative:list', this._listHandler);
+        ipcMain.on('alternative:send', this._sendHandler);
     }
 
     _send(channel, payload) {
@@ -228,6 +235,23 @@ class AlternativeControllerManager {
 
     _listHandler() {
         return this.controllers;
+    }
+
+    // From a game (axis-api AlternativeController.send): one board, picked by
+    // its slot. The name must match too, so a command aimed at a board that
+    // was unplugged is not delivered to another one that took its slot. Fire
+    // and forget: a board that is not connected simply misses the command.
+    _sendHandler(event, { slot, name, data } = {}) {
+        const entry = Array.from(this._entries.values()).find((item) => item.state === STATE_CONNECTED && item.slot === slot);
+        if (!entry || entry.name !== name || !entry.port || !entry.port.isOpen) return;
+
+        const { line, dropped } = formatMessage('command', data);
+        if (dropped.length) console.warn(`alternative:send to "${name}" (slot ${slot}): dropped invalid fields ${dropped.join(', ')}`);
+
+        entry.port.write(line, (error) => {
+            if (error) console.error(`Alternative controller write failed on ${entry.path}`, error.message);
+        });
+        this._send('alternative:sent', { path: entry.path, line: line.trimEnd() });
     }
 }
 
