@@ -16,7 +16,7 @@ const formatMessage = require('../utils/formatMessage');
 // serialport 10's update() sends a wrong speed on macOS for rates without a
 // termios constant (above 230400), and reopening resets Uno-like boards, so
 // they announce themselves again at their own speed.
-const BAUD_RATES = [115200, 9600, 1000000];
+const BAUD_RATES = [115200, 300000];
 // Per speed. Opening the port resets most Arduino boards (DTR); an Uno needs
 // about two seconds to boot before it can announce itself. A silent board is
 // rejected after BAUD_RATES.length * HANDSHAKE_TIMEOUT.
