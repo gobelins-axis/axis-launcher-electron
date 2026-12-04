@@ -7,22 +7,29 @@ const { ReadlineParser } = require('@serialport/parser-readline');
 const parseMessage = require('../utils/parseMessage');
 const formatMessage = require('../utils/formatMessage');
 
-// Alternative boards talk at the de-facto default of Uno / Nano / ESP32
-// sketches. Teensy ignores the baud rate on USB serial.
-const BAUD_RATE = 115200;
-// Speeds a board may ask for in its ready message (`__baud:<n>`). Only matters
-// for boards behind a USB-serial chip (Uno, Nano, most ESP32 dev boards).
-const ALLOWED_BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 250000, 500000, 1000000, 2000000];
-// Opening the port resets most Arduino boards (DTR); an Uno needs about two
-// seconds to boot before it can announce itself.
+// Speeds tried in turn during the handshake; the first one a board answers at
+// is kept. 115200 (the de-facto default of Uno / Nano / ESP32 sketches) comes
+// first, so existing controllers connect as fast as before. Native USB boards
+// (Teensy, Leonardo, ESP32-S3 on its USB port) ignore the speed and always
+// answer the first one.
+// The port is closed and reopened for each speed rather than changed in place:
+// serialport 10's update() sends a wrong speed on macOS for rates without a
+// termios constant (above 230400), and reopening resets Uno-like boards, so
+// they announce themselves again at their own speed.
+const BAUD_RATES = [115200, 9600, 1000000];
+// Per speed. Opening the port resets most Arduino boards (DTR); an Uno needs
+// about two seconds to boot before it can announce itself. A silent board is
+// rejected after BAUD_RATES.length * HANDSHAKE_TIMEOUT.
 const HANDSHAKE_TIMEOUT = 3000;
-// Sent right after opening, for boards that do not reset on open (Teensy).
-const PING = 'type:ping\r\n';
+// Sent right after opening, for boards that do not reset on open (Teensy,
+// ESP32 on macOS). The leading line break ends the garbage a board running at
+// another speed received from the previous pings, so this one is read as a
+// line of its own (sketches ignore an empty or unknown line).
+const PING = '\r\ntype:ping\r\n';
 // Slots 1 and 2 are the cabinet's own controllers.
 const FIRST_SLOT = 3;
 
 const STATE_HANDSHAKING = 'handshaking';
-const STATE_SWITCHING = 'switching'; // agreed on another baud rate, waiting for ready at that speed
 const STATE_CONNECTED = 'connected';
 const STATE_REJECTED = 'rejected';
 const STATE_CLOSED = 'closed';
@@ -33,17 +40,11 @@ const STATE_CLOSED = 'closed';
  *
  * A board is not identified by its USB ids but by a handshake. When the
  * watcher reports a new port, it is opened and pinged; the board has
- * HANDSHAKE_TIMEOUT to answer `type:ready__controller:<name>`.
+ * HANDSHAKE_TIMEOUT to answer `type:ready__controller:<name>`. Without an
+ * answer the port is reopened at the next speed of BAUD_RATES and pinged again.
  * Boards that stay silent are closed and ignored until unplugged, so the
  * launcher never keeps hold of a device plugged in for another reason (an
  * Arduino IDE upload keeps working).
- *
- * A board may ask for another speed by adding `__baud:<n>` to its ready line
- * (one of ALLOWED_BAUD_RATES). The launcher answers `type:baud__rate:<n>` at
- * 115200, switches its side and pings again; the board switches when it reads
- * the answer and announces itself again at the new speed, which accepts it.
- * Older launchers ignore the field and never answer, so the board stays at
- * 115200. A request for an unknown speed is ignored (accepted at 115200).
  *
  * Accepted boards get a slot (3, 4, ...) and send `type:alternative__...`
  * lines. The line is parsed like every other message and forwarded to the
@@ -54,7 +55,7 @@ const STATE_CLOSED = 'closed';
  *   alternative:disconnected  { slot, name, path }
  *   alternative:message       { slot, name, data }   data = fields minus `type`, plus `controller` (the name)
  *   alternative:raw           { path, line }         every line, for the debug page
- *   alternative:sent          { path, line }         every line written by alternative:send (and the baud answer), for the debug page
+ *   alternative:sent          { path, line }         every line written by alternative:send, for the debug page
  * IPC (renderer -> main):
  *   alternative:list          invoke -> [{ path, state, slot, name, baudRate, ...usb ids }]
  *   alternative:send          { slot, name, data }   written to the board in `slot` (only if it is still
@@ -119,7 +120,8 @@ class AlternativeControllerManager {
             state: STATE_HANDSHAKING,
             slot: null,
             name: null,
-            baudRate: BAUD_RATE,
+            baudIndex: 0,
+            baudRate: BAUD_RATES[0],
             port: null,
             parser: null,
             timeout: null,
@@ -127,46 +129,52 @@ class AlternativeControllerManager {
         this._entries.set(entry.path, entry);
 
         console.log(`🔌 Alternative controller candidate on ${entry.path}, waiting for ready...`);
+        this._openAt(entry, 0);
+    }
 
-        const port = new SerialPort({ path: entry.path, baudRate: BAUD_RATE, autoOpen: false });
+    _openAt(entry, baudIndex) {
+        entry.baudIndex = baudIndex;
+        entry.baudRate = BAUD_RATES[baudIndex];
+
+        const port = new SerialPort({ path: entry.path, baudRate: entry.baudRate, autoOpen: false });
         const parser = port.pipe(new ReadlineParser({ delimiter: '\r\n' }));
         entry.port = port;
         entry.parser = parser;
 
-        parser.on('data', (line) => this._lineHandler(entry, line));
-        port.on('close', () => this._closeHandler(entry));
-        port.on('error', (error) => this._errorHandler(entry, error));
+        // Events of a port closed for the next speed are ignored.
+        parser.on('data', (line) => {
+            if (entry.port === port) this._lineHandler(entry, line);
+        });
+        port.on('close', () => {
+            if (entry.port === port) this._closeHandler(entry);
+        });
+        port.on('error', (error) => {
+            if (entry.port === port) this._errorHandler(entry, error);
+        });
 
         port.open((error) => {
+            if (entry.port !== port) return;
             if (error) return this._errorHandler(entry, error);
             port.write(PING);
             entry.timeout = setTimeout(() => this._handshakeTimeoutHandler(entry), HANDSHAKE_TIMEOUT);
         });
     }
 
-    _switchBaudRate(entry, baudRate) {
-        clearTimeout(entry.timeout);
-        entry.state = STATE_SWITCHING;
-        console.log(`⏩ ${entry.path} asks for ${baudRate} baud, switching...`);
-
+    // Close the port, then reopen it at the next speed (the path is locked
+    // until the close completes).
+    _tryNextBaudRate(entry) {
         const port = entry.port;
-        const line = `type:baud__rate:${baudRate}`;
-        port.write(`${line}\r\n`);
-        this._send('alternative:sent', { path: entry.path, line });
-        // Wait for the answer to leave at the old speed before changing ours.
-        port.drain((drainError) => {
-            if (drainError) return this._errorHandler(entry, drainError);
-            if (entry.port !== port || entry.state !== STATE_SWITCHING) return;
-            port.update({ baudRate }, (updateError) => {
-                if (updateError) return this._errorHandler(entry, updateError);
-                entry.baudRate = baudRate;
-                // The board announces itself after switching; the ping covers
-                // the case where that line went out before our side switched.
-                port.write(PING);
-            });
-        });
+        const next = entry.baudIndex + 1;
+        entry.port = null;
+        console.log(`⏩ ${entry.path} silent at ${entry.baudRate} baud, trying ${BAUD_RATES[next]}...`);
 
-        entry.timeout = setTimeout(() => this._handshakeTimeoutHandler(entry), HANDSHAKE_TIMEOUT);
+        const reopen = () => {
+            // Unplugged or torn down meanwhile.
+            if (this._entries.get(entry.path) !== entry || entry.state !== STATE_HANDSHAKING) return;
+            this._openAt(entry, next);
+        };
+        if (port && port.isOpen) port.close(reopen);
+        else reopen();
     }
 
     _accept(entry, data) {
@@ -232,18 +240,6 @@ class AlternativeControllerManager {
         const data = parseMessage(line);
 
         if (entry.state === STATE_HANDSHAKING) {
-            if (data.type !== 'ready') return;
-            const baudRate = Number(data.baud);
-            if (data.baud !== undefined && baudRate !== entry.baudRate) {
-                if (ALLOWED_BAUD_RATES.includes(baudRate)) return this._switchBaudRate(entry, baudRate);
-                console.warn(`${entry.path} asked for unsupported baud rate "${data.baud}", staying at ${entry.baudRate}`);
-            }
-            this._accept(entry, data);
-            return;
-        }
-
-        // Any ready at the new speed confirms the switch (its baud field is ignored).
-        if (entry.state === STATE_SWITCHING) {
             if (data.type === 'ready') this._accept(entry, data);
             return;
         }
@@ -262,8 +258,10 @@ class AlternativeControllerManager {
     }
 
     _handshakeTimeoutHandler(entry) {
-        if (entry.state === STATE_HANDSHAKING) return this._reject(entry, 'no ready message');
-        if (entry.state === STATE_SWITCHING) return this._reject(entry, `no ready message at ${entry.baudRate} baud`);
+        if (entry.state !== STATE_HANDSHAKING) return;
+        entry.timeout = null;
+        if (entry.baudIndex + 1 < BAUD_RATES.length) return this._tryNextBaudRate(entry);
+        this._reject(entry, `no ready message at ${BAUD_RATES.join(', ')} baud`);
     }
 
     _closeHandler(entry) {
@@ -278,7 +276,12 @@ class AlternativeControllerManager {
 
     _errorHandler(entry, error) {
         console.error(`Alternative controller error on ${entry.path}`, error.message);
-        if (entry.state === STATE_HANDSHAKING || entry.state === STATE_SWITCHING) return this._reject(entry, error.message);
+        if (entry.state === STATE_HANDSHAKING) {
+            clearTimeout(entry.timeout);
+            entry.timeout = null;
+            if (entry.baudIndex + 1 < BAUD_RATES.length) return this._tryNextBaudRate(entry);
+            return this._reject(entry, error.message);
+        }
         this._teardown(entry);
     }
 
