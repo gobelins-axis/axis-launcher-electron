@@ -1,4 +1,5 @@
 // Vendor
+const path = require('path');
 const { app } = require('electron');
 const { ipcMain } = require('electron');
 const { SerialPort } = require('serialport');
@@ -82,6 +83,11 @@ function start(boardPort) {
 }
 
 app.whenReady().then(() => {
+    // In dev (npm start) the Dock shows Electron's icon; the packaged app already has its own.
+    if (process.platform === 'darwin' && !app.isPackaged) {
+        app.dock.setIcon(path.join(__dirname, '../icon.png'));
+    }
+
     getBoardPort().then(
         (boardPort) => {
             start(boardPort);
