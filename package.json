@@ -4,6 +4,7 @@
   "description": "Application that starts games",
   "main": "src/main.js",
   "scripts": {
+    "postinstall": "node scripts/set-dev-app-name.js",
     "start": "electron-forge start",
     "package": "electron-forge package",
     "make": "electron-forge make"
