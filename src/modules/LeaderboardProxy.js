@@ -64,6 +64,14 @@ class LeaderboardProxy {
         const score = data.score;
         const token = this._firebaseAuthentificator.token;
 
+        if (!token) {
+            const message = this._firebaseAuthentificator.isEnabled
+                ? 'Unable to post score: authentication token not ready yet'
+                : 'Unable to post score: this launcher has no Firebase service account';
+            event.sender.send('leaderboard:post:error', { message });
+            return;
+        }
+
         this._firebaseApplication.postScore(token, id, score)
             .then(
                 () => {

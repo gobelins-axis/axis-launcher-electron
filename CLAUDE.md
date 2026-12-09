@@ -8,7 +8,7 @@ calibration. The cross-repo picture and the shared contracts are in
 
 ## Run and build
 
-- `npm install`, then `npm start` (electron-forge). Needs secret env files, ask the team.
+- `npm install`, then `npm start` (electron-forge). Needs `env.json` (ask the team). `firebase-service-account.json` is optional and must stay private: without it (or with an empty/invalid one) the app runs, reads leaderboards, but `leaderboard:post` answers `leaderboard:post:error`; only the cabinet's build needs it.
 - `npm run make` to package; on Apple Silicon: `npm run make -- --arch=x64 --platform=darwin`. The `usb` package ships its native binding as per-platform optional dependencies (`@node-usb/usb-darwin-*`); npm only installs the one matching the dev machine, so before an x64 build on Apple Silicon make sure `@node-usb/usb-darwin-x64` is present in `node_modules`. On the cabinet the app must be started with `open -a axis-launcher.app` (see README).
 - The board port is found with `SerialPort.list()` in `src/utils/getBoardPort.js`: it picks the Teensy by USB vendor id (PJRC `16c0`, product `0483` in USB Serial mode) and refuses to guess when several Teensies are plugged in (pass a `serialNumber` to pin one). No `arduino-cli` needed at runtime. Close the Arduino IDE serial monitor before launching, only one process can hold the port.
 - Electron 17, `nodeIntegration: true`, `contextIsolation: false`: pages can `require('electron')` directly and the preload passes `ipcRenderer` to axis-api via `window.__axis__`.
